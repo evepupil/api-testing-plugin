@@ -20,8 +20,9 @@ export default defineContentScript({
   matches: ['<all_urls>'],
   runAt: 'document_idle',
   main() {
-    if (document.getElementById(HOST_ID)) {
-      return;
+    const existingHost = document.getElementById(HOST_ID);
+    if (existingHost) {
+      existingHost.remove();
     }
 
     const host = document.createElement('div');
@@ -139,7 +140,6 @@ export default defineContentScript({
 
     const exportPopover = document.createElement('div');
     exportPopover.className = 'wxt-api-capture__export-popover';
-    exportPopover.hidden = true;
     toolbar.appendChild(exportPopover);
 
     const exportTitle = document.createElement('strong');
@@ -221,8 +221,7 @@ export default defineContentScript({
       panelVisible = !panelVisible;
       panel.hidden = !panelVisible;
       if (!panelVisible) {
-        exportOptionsVisible = false;
-        renderExportPopover();
+        closeExportPopover();
       }
     });
 
@@ -238,7 +237,7 @@ export default defineContentScript({
       requestMap.clear();
       selectedRequestIds.clear();
       selectedRequestId = null;
-      exportOptionsVisible = false;
+      closeExportPopover();
       clearStatus(statusLine);
       renderAll();
     });
@@ -246,8 +245,16 @@ export default defineContentScript({
     closeButton.addEventListener('click', () => {
       panelVisible = false;
       panel.hidden = true;
-      exportOptionsVisible = false;
-      renderExportPopover();
+      closeExportPopover();
+    });
+
+    window.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !panelVisible) {
+        return;
+      }
+      panelVisible = false;
+      panel.hidden = true;
+      closeExportPopover();
     });
 
     searchInput.addEventListener('input', () => {
@@ -268,8 +275,7 @@ export default defineContentScript({
     });
 
     cancelExportButton.addEventListener('click', () => {
-      exportOptionsVisible = false;
-      renderExportPopover();
+      closeExportPopover();
     });
 
     confirmExportButton.addEventListener('click', () => {
@@ -294,11 +300,24 @@ export default defineContentScript({
         JSON.stringify(payload, null, 2),
         `api-capture-${formatExportDate(new Date())}.json`
       );
-      exportOptionsVisible = false;
-      renderExportPopover();
+      closeExportPopover();
       showStatus(statusLine, `已导出 ${exported.length} 条请求`, statusTimer, (value) => {
         statusTimer = value;
       });
+    });
+
+    panel.addEventListener('click', (event) => {
+      if (!exportOptionsVisible) {
+        return;
+      }
+      const target = event.target;
+      if (!(target instanceof Node)) {
+        return;
+      }
+      if (exportPopover.contains(target) || exportButton.contains(target)) {
+        return;
+      }
+      closeExportPopover();
     });
 
     chrome.runtime.onMessage.addListener((message: any) => {
@@ -382,11 +401,16 @@ export default defineContentScript({
     }
 
     function renderExportPopover(): void {
-      exportPopover.hidden = !exportOptionsVisible;
+      exportPopover.classList.toggle('is-open', exportOptionsVisible);
       optionMap.includeRequestHeaders.checked = exportOptions.includeRequestHeaders;
       optionMap.includeRequestBody.checked = exportOptions.includeRequestBody;
       optionMap.includeResponseHeaders.checked = exportOptions.includeResponseHeaders;
       optionMap.includeResponseBody.checked = exportOptions.includeResponseBody;
+    }
+
+    function closeExportPopover(): void {
+      exportOptionsVisible = false;
+      renderExportPopover();
     }
 
     function renderTabButtons(): void {
@@ -751,6 +775,10 @@ function getStyles(): string {
       grid-template-rows: auto auto 1fr;
     }
 
+    .wxt-api-capture__panel[hidden] {
+      display: none !important;
+    }
+
     .wxt-api-capture__header {
       min-height: 46px;
       display: flex;
@@ -851,9 +879,13 @@ function getStyles(): string {
       box-shadow: 0 12px 30px rgba(15, 23, 42, 0.15);
       padding: 10px;
       box-sizing: border-box;
-      display: grid;
+      display: none;
       gap: 8px;
       font-size: 12px;
+    }
+
+    .wxt-api-capture__export-popover.is-open {
+      display: grid;
     }
 
     .wxt-api-capture__export-list {
