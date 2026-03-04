@@ -7,6 +7,13 @@ type RuntimeResponse<T extends Record<string, unknown>> = {
 
 type DetailTab = 'request-headers' | 'request-body' | 'response-headers' | 'response-body';
 
+type ExportOptions = {
+  includeRequestHeaders: boolean;
+  includeRequestBody: boolean;
+  includeResponseHeaders: boolean;
+  includeResponseBody: boolean;
+};
+
 const HOST_ID = 'api-capture-inspector-host';
 
 export default defineContentScript({
@@ -29,10 +36,20 @@ export default defineContentScript({
       requestCount: 0
     };
     const requestMap = new Map<string, CapturedRequest>();
+    const selectedRequestIds = new Set<string>();
+    const exportOptions: ExportOptions = {
+      includeRequestHeaders: true,
+      includeRequestBody: true,
+      includeResponseHeaders: false,
+      includeResponseBody: true
+    };
+
     let selectedRequestId: string | null = null;
     let selectedDetailTab: DetailTab = 'request-headers';
     let keyword = '';
     let panelVisible = false;
+    let exportOptionsVisible = false;
+    let statusTimer: number | null = null;
 
     const style = document.createElement('style');
     style.textContent = getStyles();
@@ -88,10 +105,79 @@ export default defineContentScript({
     toolbar.className = 'wxt-api-capture__toolbar';
     panel.appendChild(toolbar);
 
+    const toolbarMain = document.createElement('div');
+    toolbarMain.className = 'wxt-api-capture__toolbar-main';
+    toolbar.appendChild(toolbarMain);
+
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
     searchInput.placeholder = '搜索 URL / 方法 / 状态码';
-    toolbar.appendChild(searchInput);
+    toolbarMain.appendChild(searchInput);
+
+    const toolbarActions = document.createElement('div');
+    toolbarActions.className = 'wxt-api-capture__toolbar-actions';
+    toolbarMain.appendChild(toolbarActions);
+
+    const selectAllButton = document.createElement('button');
+    selectAllButton.type = 'button';
+    selectAllButton.textContent = '全选';
+    toolbarActions.appendChild(selectAllButton);
+
+    const exportButton = document.createElement('button');
+    exportButton.type = 'button';
+    exportButton.textContent = '导出 JSON';
+    toolbarActions.appendChild(exportButton);
+
+    const selectedInfo = document.createElement('span');
+    selectedInfo.className = 'wxt-api-capture__selected-info';
+    toolbarActions.appendChild(selectedInfo);
+
+    const statusLine = document.createElement('div');
+    statusLine.className = 'wxt-api-capture__status-line';
+    statusLine.hidden = true;
+    toolbar.appendChild(statusLine);
+
+    const exportPopover = document.createElement('div');
+    exportPopover.className = 'wxt-api-capture__export-popover';
+    exportPopover.hidden = true;
+    toolbar.appendChild(exportPopover);
+
+    const exportTitle = document.createElement('strong');
+    exportTitle.textContent = '导出字段';
+    exportPopover.appendChild(exportTitle);
+
+    const exportList = document.createElement('div');
+    exportList.className = 'wxt-api-capture__export-list';
+    exportPopover.appendChild(exportList);
+
+    const optionMap: Record<keyof ExportOptions, HTMLInputElement> = {
+      includeRequestHeaders: createExportOption(exportList, '请求头', exportOptions.includeRequestHeaders, (checked) => {
+        exportOptions.includeRequestHeaders = checked;
+      }),
+      includeRequestBody: createExportOption(exportList, '请求体', exportOptions.includeRequestBody, (checked) => {
+        exportOptions.includeRequestBody = checked;
+      }),
+      includeResponseHeaders: createExportOption(exportList, '返回头', exportOptions.includeResponseHeaders, (checked) => {
+        exportOptions.includeResponseHeaders = checked;
+      }),
+      includeResponseBody: createExportOption(exportList, '返回体', exportOptions.includeResponseBody, (checked) => {
+        exportOptions.includeResponseBody = checked;
+      })
+    };
+
+    const exportActions = document.createElement('div');
+    exportActions.className = 'wxt-api-capture__export-actions';
+    exportPopover.appendChild(exportActions);
+
+    const confirmExportButton = document.createElement('button');
+    confirmExportButton.type = 'button';
+    confirmExportButton.textContent = '确认导出';
+    exportActions.appendChild(confirmExportButton);
+
+    const cancelExportButton = document.createElement('button');
+    cancelExportButton.type = 'button';
+    cancelExportButton.textContent = '取消';
+    exportActions.appendChild(cancelExportButton);
 
     const layout = document.createElement('div');
     layout.className = 'wxt-api-capture__layout';
@@ -134,6 +220,10 @@ export default defineContentScript({
     actionButton.addEventListener('click', () => {
       panelVisible = !panelVisible;
       panel.hidden = !panelVisible;
+      if (!panelVisible) {
+        exportOptionsVisible = false;
+        renderExportPopover();
+      }
     });
 
     toggleCaptureButton.addEventListener('click', async () => {
@@ -146,18 +236,69 @@ export default defineContentScript({
       const response = await sendRuntimeMessage<{ state: CaptureState }>({ type: 'CAPTURE_CLEAR' });
       applyState(state, response.state);
       requestMap.clear();
+      selectedRequestIds.clear();
       selectedRequestId = null;
+      exportOptionsVisible = false;
+      clearStatus(statusLine);
       renderAll();
     });
 
     closeButton.addEventListener('click', () => {
       panelVisible = false;
       panel.hidden = true;
+      exportOptionsVisible = false;
+      renderExportPopover();
     });
 
     searchInput.addEventListener('input', () => {
       keyword = searchInput.value.trim().toLowerCase();
       renderList();
+      renderSelectionState();
+    });
+
+    selectAllButton.addEventListener('click', () => {
+      toggleSelectAllFiltered();
+      renderSelectionState();
+      renderList();
+    });
+
+    exportButton.addEventListener('click', () => {
+      exportOptionsVisible = !exportOptionsVisible;
+      renderExportPopover();
+    });
+
+    cancelExportButton.addEventListener('click', () => {
+      exportOptionsVisible = false;
+      renderExportPopover();
+    });
+
+    confirmExportButton.addEventListener('click', () => {
+      const selectedRequests = getSortedRequests().filter((request) => selectedRequestIds.has(request.id));
+      if (selectedRequests.length === 0) {
+        showStatus(statusLine, '请先勾选要导出的请求', statusTimer, (value) => {
+          statusTimer = value;
+        });
+        return;
+      }
+
+      const exported = selectedRequests.map((request) => toExportRecord(request, exportOptions));
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        tabId: state.tabId,
+        count: exported.length,
+        options: exportOptions,
+        requests: exported
+      };
+
+      downloadJson(
+        JSON.stringify(payload, null, 2),
+        `api-capture-${formatExportDate(new Date())}.json`
+      );
+      exportOptionsVisible = false;
+      renderExportPopover();
+      showStatus(statusLine, `已导出 ${exported.length} 条请求`, statusTimer, (value) => {
+        statusTimer = value;
+      });
     });
 
     chrome.runtime.onMessage.addListener((message: any) => {
@@ -182,6 +323,7 @@ export default defineContentScript({
 
       if (message?.type === 'CAPTURE_CLEARED') {
         requestMap.clear();
+        selectedRequestIds.clear();
         selectedRequestId = null;
         if (message.state) {
           applyState(state, message.state as CaptureState);
@@ -215,8 +357,11 @@ export default defineContentScript({
     }
 
     function renderAll(): void {
+      cleanupSelections();
       renderHeaderState();
       renderTabButtons();
+      renderSelectionState();
+      renderExportPopover();
       renderList();
       renderDetail();
     }
@@ -227,6 +372,23 @@ export default defineContentScript({
       toggleCaptureButton.textContent = state.enabled ? '停止捕获' : '开始捕获';
     }
 
+    function renderSelectionState(): void {
+      const filtered = getFilteredRequests();
+      const selectedInFilter = filtered.filter((item) => selectedRequestIds.has(item.id)).length;
+      const allSelected = filtered.length > 0 && selectedInFilter === filtered.length;
+      selectAllButton.textContent = allSelected ? '取消全选' : '全选';
+      selectAllButton.disabled = filtered.length === 0;
+      selectedInfo.textContent = `已选 ${selectedRequestIds.size}`;
+    }
+
+    function renderExportPopover(): void {
+      exportPopover.hidden = !exportOptionsVisible;
+      optionMap.includeRequestHeaders.checked = exportOptions.includeRequestHeaders;
+      optionMap.includeRequestBody.checked = exportOptions.includeRequestBody;
+      optionMap.includeResponseHeaders.checked = exportOptions.includeResponseHeaders;
+      optionMap.includeResponseBody.checked = exportOptions.includeResponseBody;
+    }
+
     function renderTabButtons(): void {
       for (const tab of tabButtons) {
         tab.button.classList.toggle('is-active', tab.key === selectedDetailTab);
@@ -234,7 +396,7 @@ export default defineContentScript({
     }
 
     function renderList(): void {
-      const requests = getSortedRequests().filter((request) => matchKeyword(request, keyword));
+      const requests = getFilteredRequests();
       listSection.innerHTML = '';
 
       if (requests.length === 0) {
@@ -246,12 +408,34 @@ export default defineContentScript({
       }
 
       for (const request of requests) {
+        const row = document.createElement('div');
+        row.className = 'wxt-api-capture__item-row';
+
+        const selectCell = document.createElement('div');
+        selectCell.className = 'wxt-api-capture__select-cell';
+        row.appendChild(selectCell);
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'wxt-api-capture__checkbox';
+        checkbox.checked = selectedRequestIds.has(request.id);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) {
+            selectedRequestIds.add(request.id);
+          } else {
+            selectedRequestIds.delete(request.id);
+          }
+          renderSelectionState();
+        });
+        selectCell.appendChild(checkbox);
+
         const item = document.createElement('button');
         item.type = 'button';
         item.className = 'wxt-api-capture__item';
         if (request.id === selectedRequestId) {
           item.classList.add('is-active');
         }
+        row.appendChild(item);
 
         const method = document.createElement('span');
         method.className = 'wxt-api-capture__method';
@@ -279,7 +463,7 @@ export default defineContentScript({
           renderDetail();
         });
 
-        listSection.appendChild(item);
+        listSection.appendChild(row);
       }
     }
 
@@ -308,8 +492,38 @@ export default defineContentScript({
       detailContent.textContent = bodyText(request.responseBody);
     }
 
+    function toggleSelectAllFiltered(): void {
+      const filtered = getFilteredRequests();
+      const allSelected = filtered.length > 0 && filtered.every((item) => selectedRequestIds.has(item.id));
+      if (allSelected) {
+        for (const item of filtered) {
+          selectedRequestIds.delete(item.id);
+        }
+      } else {
+        for (const item of filtered) {
+          selectedRequestIds.add(item.id);
+        }
+      }
+    }
+
+    function cleanupSelections(): void {
+      for (const id of Array.from(selectedRequestIds.values())) {
+        if (!requestMap.has(id)) {
+          selectedRequestIds.delete(id);
+        }
+      }
+
+      if (selectedRequestId && !requestMap.has(selectedRequestId)) {
+        selectedRequestId = getSortedRequests()[0]?.id ?? null;
+      }
+    }
+
     function getSortedRequests(): CapturedRequest[] {
       return Array.from(requestMap.values()).sort((a, b) => b.startTime - a.startTime);
+    }
+
+    function getFilteredRequests(): CapturedRequest[] {
+      return getSortedRequests().filter((request) => matchKeyword(request, keyword));
     }
   }
 });
@@ -378,6 +592,108 @@ function matchKeyword(request: CapturedRequest, keyword: string): boolean {
   return haystack.includes(keyword);
 }
 
+function toExportRecord(request: CapturedRequest, options: ExportOptions): Record<string, unknown> {
+  const record: Record<string, unknown> = {
+    id: request.id,
+    method: request.method,
+    url: request.url,
+    status: request.status,
+    statusText: request.statusText,
+    resourceType: request.resourceType,
+    startTime: request.startTime,
+    endTime: request.endTime,
+    durationMs: request.durationMs,
+    mimeType: request.mimeType,
+    encodedDataLength: request.encodedDataLength,
+    errorText: request.errorText
+  };
+
+  if (options.includeRequestHeaders) {
+    record.requestHeaders = request.requestHeaders;
+  }
+  if (options.includeRequestBody) {
+    record.requestBody = request.requestBody ?? null;
+  }
+  if (options.includeResponseHeaders) {
+    record.responseHeaders = request.responseHeaders;
+  }
+  if (options.includeResponseBody) {
+    record.responseBody = request.responseBody ?? null;
+  }
+
+  return record;
+}
+
+function downloadJson(content: string, filename: string): void {
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+function formatExportDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hour = String(date.getHours()).padStart(2, '0');
+  const minute = String(date.getMinutes()).padStart(2, '0');
+  const second = String(date.getSeconds()).padStart(2, '0');
+  return `${year}${month}${day}-${hour}${minute}${second}`;
+}
+
+function createExportOption(
+  container: HTMLElement,
+  labelText: string,
+  checked: boolean,
+  onChange: (checked: boolean) => void
+): HTMLInputElement {
+  const label = document.createElement('label');
+  label.className = 'wxt-api-capture__export-option';
+  container.appendChild(label);
+
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = checked;
+  checkbox.addEventListener('change', () => onChange(checkbox.checked));
+  label.appendChild(checkbox);
+
+  const text = document.createElement('span');
+  text.textContent = labelText;
+  label.appendChild(text);
+
+  return checkbox;
+}
+
+function showStatus(
+  statusLine: HTMLDivElement,
+  message: string,
+  currentTimer: number | null,
+  setTimer: (timer: number | null) => void
+): void {
+  if (currentTimer !== null) {
+    window.clearTimeout(currentTimer);
+    setTimer(null);
+  }
+
+  statusLine.textContent = message;
+  statusLine.hidden = false;
+  const timer = window.setTimeout(() => {
+    clearStatus(statusLine);
+    setTimer(null);
+  }, 3000);
+  setTimer(timer);
+}
+
+function clearStatus(statusLine: HTMLDivElement): void {
+  statusLine.hidden = true;
+  statusLine.textContent = '';
+}
+
 function getStyles(): string {
   return `
     .wxt-api-capture {
@@ -431,10 +747,12 @@ function getStyles(): string {
       background: #fff;
       color: #0f172a;
       box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+      display: grid;
+      grid-template-rows: auto auto 1fr;
     }
 
     .wxt-api-capture__header {
-      height: 46px;
+      min-height: 46px;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -461,25 +779,115 @@ function getStyles(): string {
     }
 
     .wxt-api-capture__toolbar {
+      position: relative;
       border-bottom: 1px solid #e5e7eb;
       padding: 8px 12px;
       box-sizing: border-box;
+      background: #fff;
     }
 
-    .wxt-api-capture__toolbar > input {
-      width: 100%;
+    .wxt-api-capture__toolbar-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .wxt-api-capture__toolbar-main > input {
+      flex: 1;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
       padding: 6px 10px;
       font-size: 12px;
       box-sizing: border-box;
       outline: none;
+      min-width: 120px;
+    }
+
+    .wxt-api-capture__toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .wxt-api-capture__toolbar-actions > button {
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #fff;
+      color: #0f172a;
+      cursor: pointer;
+      padding: 5px 10px;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .wxt-api-capture__toolbar-actions > button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .wxt-api-capture__selected-info {
+      font-size: 12px;
+      color: #64748b;
+      white-space: nowrap;
+    }
+
+    .wxt-api-capture__status-line {
+      margin-top: 6px;
+      color: #0369a1;
+      font-size: 12px;
+    }
+
+    .wxt-api-capture__export-popover {
+      position: absolute;
+      right: 12px;
+      top: 46px;
+      z-index: 2;
+      width: 220px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #fff;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.15);
+      padding: 10px;
+      box-sizing: border-box;
+      display: grid;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .wxt-api-capture__export-list {
+      display: grid;
+      gap: 6px;
+    }
+
+    .wxt-api-capture__export-option {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #334155;
+    }
+
+    .wxt-api-capture__export-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .wxt-api-capture__export-actions > button {
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #fff;
+      color: #0f172a;
+      cursor: pointer;
+      padding: 4px 8px;
+      font-size: 12px;
     }
 
     .wxt-api-capture__layout {
       display: grid;
       grid-template-columns: 44% 56%;
-      height: calc(100% - 95px);
+      min-height: 0;
     }
 
     .wxt-api-capture__list {
@@ -488,10 +896,30 @@ function getStyles(): string {
       background: #fff;
     }
 
+    .wxt-api-capture__item-row {
+      display: grid;
+      grid-template-columns: 30px 1fr;
+      align-items: stretch;
+      border-bottom: 1px solid #f1f5f9;
+    }
+
+    .wxt-api-capture__select-cell {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #fff;
+    }
+
+    .wxt-api-capture__checkbox {
+      width: 14px;
+      height: 14px;
+      accent-color: #0284c7;
+      cursor: pointer;
+    }
+
     .wxt-api-capture__item {
       width: 100%;
       border: none;
-      border-bottom: 1px solid #f1f5f9;
       background: #fff;
       display: grid;
       grid-template-columns: 58px 1fr 56px 72px;
@@ -543,6 +971,7 @@ function getStyles(): string {
       grid-template-rows: 42px 1fr;
       overflow: hidden;
       background: #fff;
+      min-height: 0;
     }
 
     .wxt-api-capture__detail-tabs {
