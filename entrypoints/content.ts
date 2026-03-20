@@ -15,6 +15,8 @@ type ExportOptions = {
 };
 
 const HOST_ID = 'api-capture-inspector-host';
+const SPLIT_MIN_LIST_WIDTH = 260;
+const SPLIT_MIN_DETAIL_WIDTH = 320;
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -51,6 +53,7 @@ export default defineContentScript({
     let panelVisible = false;
     let exportOptionsVisible = false;
     let statusTimer: number | null = null;
+    let resizing = false;
 
     const style = document.createElement('style');
     style.textContent = getStyles();
@@ -185,7 +188,13 @@ export default defineContentScript({
 
     const listSection = document.createElement('div');
     listSection.className = 'wxt-api-capture__list';
+    listSection.style.width = '44%';
     layout.appendChild(listSection);
+
+    const splitter = document.createElement('div');
+    splitter.className = 'wxt-api-capture__splitter';
+    splitter.title = '拖拽调整左右宽度';
+    layout.appendChild(splitter);
 
     const detailSection = document.createElement('div');
     detailSection.className = 'wxt-api-capture__detail';
@@ -222,6 +231,8 @@ export default defineContentScript({
       panel.hidden = !panelVisible;
       if (!panelVisible) {
         closeExportPopover();
+      } else {
+        requestAnimationFrame(() => normalizeSplitWidth());
       }
     });
 
@@ -246,6 +257,7 @@ export default defineContentScript({
       panelVisible = false;
       panel.hidden = true;
       closeExportPopover();
+      endResize();
     });
 
     window.addEventListener('keydown', (event) => {
@@ -255,6 +267,37 @@ export default defineContentScript({
       panelVisible = false;
       panel.hidden = true;
       closeExportPopover();
+      endResize();
+    });
+
+    splitter.addEventListener('pointerdown', (event) => {
+      if (!panelVisible) {
+        return;
+      }
+      resizing = true;
+      splitter.setPointerCapture(event.pointerId);
+      layout.classList.add('is-resizing');
+      document.body.style.userSelect = 'none';
+      resizeByClientX(event.clientX);
+    });
+
+    splitter.addEventListener('pointermove', (event) => {
+      if (!resizing) {
+        return;
+      }
+      resizeByClientX(event.clientX);
+    });
+
+    splitter.addEventListener('pointerup', () => {
+      endResize();
+    });
+
+    splitter.addEventListener('pointercancel', () => {
+      endResize();
+    });
+
+    window.addEventListener('resize', () => {
+      normalizeSplitWidth();
     });
 
     searchInput.addEventListener('input', () => {
@@ -476,11 +519,6 @@ export default defineContentScript({
         status.textContent = request.status ? String(request.status) : '-';
         item.appendChild(status);
 
-        const duration = document.createElement('span');
-        duration.className = 'wxt-api-capture__duration';
-        duration.textContent = request.durationMs !== undefined ? `${request.durationMs}ms` : '-';
-        item.appendChild(duration);
-
         item.addEventListener('click', () => {
           selectedRequestId = request.id;
           renderList();
@@ -548,6 +586,40 @@ export default defineContentScript({
 
     function getFilteredRequests(): CapturedRequest[] {
       return getSortedRequests().filter((request) => matchKeyword(request, keyword));
+    }
+
+    function resizeByClientX(clientX: number): void {
+      const bounds = layout.getBoundingClientRect();
+      if (bounds.width <= 0) {
+        return;
+      }
+      const rawWidth = clientX - bounds.left;
+      const next = clampListWidth(rawWidth, bounds.width);
+      listSection.style.width = `${next}px`;
+    }
+
+    function normalizeSplitWidth(): void {
+      const totalWidth = layout.getBoundingClientRect().width;
+      if (totalWidth <= 0) {
+        return;
+      }
+      const current = listSection.getBoundingClientRect().width || totalWidth * 0.44;
+      const next = clampListWidth(current, totalWidth);
+      listSection.style.width = `${next}px`;
+    }
+
+    function clampListWidth(width: number, totalWidth: number): number {
+      const max = Math.max(SPLIT_MIN_LIST_WIDTH, totalWidth - SPLIT_MIN_DETAIL_WIDTH - 8);
+      return Math.min(max, Math.max(SPLIT_MIN_LIST_WIDTH, width));
+    }
+
+    function endResize(): void {
+      if (!resizing) {
+        return;
+      }
+      resizing = false;
+      layout.classList.remove('is-resizing');
+      document.body.style.userSelect = '';
     }
   }
 });
@@ -917,15 +989,27 @@ function getStyles(): string {
     }
 
     .wxt-api-capture__layout {
-      display: grid;
-      grid-template-columns: 44% 56%;
+      display: flex;
       min-height: 0;
     }
 
+    .wxt-api-capture__layout.is-resizing {
+      cursor: col-resize;
+    }
+
     .wxt-api-capture__list {
-      border-right: 1px solid #e5e7eb;
+      flex: 0 0 auto;
+      min-width: 260px;
       overflow: auto;
       background: #fff;
+    }
+
+    .wxt-api-capture__splitter {
+      width: 8px;
+      cursor: col-resize;
+      background: linear-gradient(to right, transparent 0, #e2e8f0 50%, transparent 100%);
+      flex: 0 0 8px;
+      touch-action: none;
     }
 
     .wxt-api-capture__item-row {
@@ -954,7 +1038,7 @@ function getStyles(): string {
       border: none;
       background: #fff;
       display: grid;
-      grid-template-columns: 58px 1fr 56px 72px;
+      grid-template-columns: 58px 1fr 56px;
       align-items: center;
       padding: 8px 10px;
       gap: 8px;
@@ -985,8 +1069,7 @@ function getStyles(): string {
       color: #334155;
     }
 
-    .wxt-api-capture__status,
-    .wxt-api-capture__duration {
+    .wxt-api-capture__status {
       color: #64748b;
       text-align: right;
       font-variant-numeric: tabular-nums;
@@ -999,6 +1082,8 @@ function getStyles(): string {
     }
 
     .wxt-api-capture__detail {
+      flex: 1;
+      min-width: 320px;
       display: grid;
       grid-template-rows: 42px 1fr;
       overflow: hidden;
